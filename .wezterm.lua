@@ -3,9 +3,12 @@ local config = wezterm.config_builder()
 
 local normal_font_size = 11
 local compact_font_size = 9.5
+
 local solid_bg = 1
 local opaque_bg = 0.95
 
+-- false = image/solid toggle
+-- true  = transparent/solid toggle (images disabled)
 local transparent_flag = false
 
 -- ---------------------------------------------------------------------------
@@ -105,11 +108,15 @@ config.default_domain = 'WSL:Ubuntu'
 config.check_for_updates = false
 config.enable_tab_bar = false
 config.adjust_window_size_when_changing_font_size = false
+
 config.term = 'xterm-256color'
 config.audible_bell = 'Disabled'
+
 config.color_scheme = color_scheme
+
 config.font_size = normal_font_size
 config.font = wezterm.font 'CaskaydiaMono Nerd Font Mono'
+
 config.window_decorations = 'RESIZE'
 config.window_close_confirmation = 'NeverPrompt'
 
@@ -118,31 +125,47 @@ config.window_close_confirmation = 'NeverPrompt'
 -- ---------------------------------------------------------------------------
 
 -- Background modes:
---   'hidden'      -> solid scheme color; image loaded but fully covered
---   'image'       -> background image shown
---   'transparent' -> translucent scheme color, image not visible
+--
+-- 'hidden'
+--   Solid scheme color.
+--   Image remains loaded underneath but is fully covered.
+--
+-- 'image'
+--   Background image shown.
+--   Only available when transparent_flag = false.
+--
+-- 'transparent'
+--   Translucent scheme color.
+--   Images are never visible.
+--   Only available when transparent_flag = true.
 
 local function build_background(mode)
   local layers = {}
 
   if bg_image then
-    -- Image layer is always present so it stays loaded/cached.
+    -- Keep the image layer loaded/cached.
+    -- Never display images when transparency mode is enabled.
     table.insert(layers, {
       source = { File = bg_image },
       width = '100%',
       height = '100%',
-      opacity = mode == 'transparent' and 0.0 or 1.0,
+      opacity = (
+        transparent_flag or mode == 'transparent'
+      ) and 0.0 or 1.0,
     })
   end
 
   if mode == 'hidden' or not bg_image then
+    -- Solid background.
     table.insert(layers, {
       source = { Color = scheme_bg },
       width = '100%',
       height = '100%',
       opacity = solid_bg,
     })
+
   elseif mode == 'transparent' then
+    -- Transparent background.
     table.insert(layers, {
       source = { Color = scheme_bg },
       width = '100%',
@@ -151,7 +174,8 @@ local function build_background(mode)
     })
   end
 
-  -- Without an image, 'transparent' still needs the translucent color.
+  -- Without an image, transparent mode still needs
+  -- the translucent scheme color.
   if not bg_image and mode == 'transparent' then
     layers[#layers].opacity = opaque_bg
   end
@@ -159,8 +183,8 @@ local function build_background(mode)
   return layers
 end
 
--- Always start fully opaque, with the selected image preloaded underneath
--- a solid layer.
+-- Always start fully opaque, with the selected image
+-- preloaded underneath a solid layer.
 config.background = build_background('hidden')
 
 -- ---------------------------------------------------------------------------
@@ -170,15 +194,19 @@ config.background = build_background('hidden')
 local function get_background_state(window)
   local state_key = 'startup_background_' .. tostring(window:window_id())
   local state = wezterm.GLOBAL[state_key]
+
   local dimensions = window:get_dimensions()
 
   if not state then
     state = {
       first_open = true,
+
       initial_width = dimensions.pixel_width,
       initial_height = dimensions.pixel_height,
+
       last_width = dimensions.pixel_width,
       last_height = dimensions.pixel_height,
+
       mode = 'hidden',
     }
 
@@ -193,6 +221,7 @@ local function apply_background(window, state, state_key, mode)
   wezterm.GLOBAL[state_key] = state
 
   local overrides = window:get_config_overrides() or {}
+
   overrides.background = build_background(mode)
 
   window:set_config_overrides(overrides)
@@ -227,8 +256,10 @@ wezterm.on('window-resized', function(window)
 
   -- Consume the first resize before applying overrides.
   state.first_open = false
+
   state.last_width = dimensions.pixel_width
   state.last_height = dimensions.pixel_height
+
   wezterm.GLOBAL[state_key] = state
 
   local is_startup_size =
@@ -239,8 +270,11 @@ wezterm.on('window-resized', function(window)
 
   if not is_startup_size then
     if transparent_flag then
+      -- Transparency enabled: use transparent background.
       desired_mode = 'transparent'
+
     elseif bg_image then
+      -- Transparency disabled: use selected image.
       desired_mode = 'image'
     end
   end
@@ -253,21 +287,38 @@ wezterm.on('window-resized', function(window)
 end)
 
 -- ---------------------------------------------------------------------------
--- Toggle transparency
+-- Toggle background
 -- ---------------------------------------------------------------------------
 
 wezterm.on('toggle-background', function(window)
   local state, state_key = get_background_state(window)
 
-  if state.mode == 'transparent' then
-    apply_background(
-      window,
-      state,
-      state_key,
-      bg_image and 'image' or 'hidden'
-    )
+  if transparent_flag then
+    -- Transparency mode:
+    -- Toggle between transparent and solid.
+    -- Background images are never displayed.
+
+    if state.mode == 'transparent' then
+      apply_background(window, state, state_key, 'hidden')
+    else
+      apply_background(window, state, state_key, 'transparent')
+    end
+
   else
-    apply_background(window, state, state_key, 'transparent')
+    -- Image mode:
+    -- Toggle between the selected image and solid background.
+
+    if bg_image then
+      if state.mode == 'image' then
+        apply_background(window, state, state_key, 'hidden')
+      else
+        apply_background(window, state, state_key, 'image')
+      end
+    else
+      -- No image available.
+      -- Keep the background solid.
+      apply_background(window, state, state_key, 'hidden')
+    end
   end
 end)
 
@@ -276,6 +327,11 @@ end)
 -- ---------------------------------------------------------------------------
 
 wezterm.on('cycle-background', function(window)
+  -- Disable image cycling when transparency mode is enabled.
+  if transparent_flag then
+    return
+  end
+
   if #backgrounds == 0 then
     wezterm.log_warn(
       'No supported background images found in: ' .. background_dir
@@ -285,15 +341,17 @@ wezterm.on('cycle-background', function(window)
 
   -- Advance to the next background, wrapping back to the first.
   background_index = background_index % #backgrounds + 1
+
   bg_image = backgrounds[background_index]
 
-  -- Persist this selection so it is restored on the next WezTerm launch.
+  -- Persist this selection so it is restored
+  -- on the next WezTerm launch.
   save_selected_background(bg_image)
 
   local state, state_key = get_background_state(window)
 
-  -- Immediately switch to image mode so the newly selected
-  -- background is visible.
+  -- Immediately switch to image mode so the newly
+  -- selected background is visible.
   apply_background(window, state, state_key, 'image')
 end)
 
@@ -303,6 +361,7 @@ end)
 
 wezterm.on('font-size-switch', function(window)
   local overrides = window:get_config_overrides() or {}
+
   local current_font_size = overrides.font_size or config.font_size
 
   if current_font_size == normal_font_size then
@@ -334,22 +393,16 @@ config.keys = {
     mods = 'CTRL',
     action = wezterm.action.DisableDefaultAssignment,
   },
-
-  -- Toggle image/transparent background.
   {
     key = '.',
     mods = 'ALT',
     action = wezterm.action.EmitEvent 'toggle-background',
   },
-
-  -- Toggle normal/compact font size.
   {
     key = ',',
     mods = 'ALT',
     action = wezterm.action.EmitEvent 'font-size-switch',
   },
-
-  -- Cycle to the next background image.
   {
     key = '/',
     mods = 'ALT',
